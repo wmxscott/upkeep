@@ -144,6 +144,44 @@ def test_shell_words_default(env):
     assert config.Config(shell=("zsh", "-lic")).shell_words(env) == ("zsh", "-lic")
 
 
+def test_schedule_times():
+    cfg = p('[schedule]\nat = ["20:00", "08:00", "20:00"]')
+    assert cfg.problems == []
+    assert cfg.times == (time(8, 0), time(20, 0)) and cfg.at == time(8, 0)
+    assert p('[schedule]\nat = "06:15"').times == (time(6, 15),)
+    for bad in ("[]", '["08:00", "nope"]'):
+        cfg = p(f"[schedule]\nat = {bad}")
+        assert any("[schedule] at" in x for x in cfg.problems) and cfg.times == (time(8, 0),)
+
+
+def test_tool_shell(env):
+    cfg = p(
+        '[schedule]\nshell = "/bin/sh -lc"\n'
+        '[tools.a]\nrun = "x"\nshell = "zsh -lic"\n'
+        '[tools.b]\nrun = "x"'
+    )
+    assert cfg.problems == []
+    assert cfg.tool_shell(cfg.tools["a"], env) == ("zsh", "-lic")
+    assert cfg.tool_shell(cfg.tools["b"], env) == ("/bin/sh", "-lc")
+    assert any("shell" in x for x in p('[tools.a]\nrun = "x"\nshell = ""').problems)
+
+
+@pytest.mark.parametrize(
+    ("words", "interactive"),
+    [
+        (("zsh", "-lic"), True),
+        (("zsh", "-i", "-c"), True),
+        (("bash", "--login", "-ic"), True),
+        (("zsh", "--interactive", "-c"), True),
+        (("zsh", "-lc"), False),
+        (("/bin/sh", "-c"), False),
+        (("bash", "--login", "-c"), False),
+    ],
+)
+def test_interactive_shell(words, interactive):
+    assert config.interactive_shell(words) is interactive
+
+
 def test_load_missing(env):
     with pytest.raises(ConfigError, match="up init"):
         config.load(env)

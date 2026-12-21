@@ -205,6 +205,24 @@ def _id_key(run_id: str) -> tuple[str, int]:
     return base, int(n) if n.isdigit() else 1
 
 
+def reap(state: paths.State) -> dict[str, ToolRecord]:
+    """Mark the tools a killed `up --auto` left running as failed, and return them.
+
+    Only safe while holding the tick lock, when no other auto run can be live.
+    """
+    run = next((r for r in History(state).runs() if r.trigger == "auto"), None)
+    if run is None or run.finished is not None:
+        return {}
+    killed = {}
+    for name, rec in run.tools.items():
+        if rec.status in ("running", "pending"):
+            rec.status, rec.reason = "failed", "interrupted: the run was killed"
+            killed[name] = rec
+    if killed:
+        run.save()
+    return killed
+
+
 # usage counts, for sorting the picker
 
 

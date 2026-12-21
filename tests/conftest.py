@@ -44,7 +44,9 @@ def write_config(env):
 def no_side_effects(monkeypatch):
     """No test may post a notification or reach launchctl/systemctl."""
     sent: list[tuple[str, str]] = []
-    monkeypatch.setattr(notify, "send", lambda title, msg: sent.append((title, msg)) or True)
+    monkeypatch.setattr(
+        notify, "send", lambda title, msg, path=None: sent.append((title, msg)) or True
+    )
 
     def refuse(argv):
         raise AssertionError(f"test tried to run {argv}")

@@ -32,8 +32,8 @@ class Upkeep < Formula
     virtualenv_install_with_resources
   end
 
-  # No service block: `up schedule install` sets up the hourly job itself, so
-  # it runs through your login shell and sees the same PATH you do.
+  # No service block: `up schedule install` sets up the job itself, at the
+  # config's schedule.at times, and runs each tool through your login shell.
   def caveats
     <<~EOS
       Write a starter config, then schedule the tools you mark auto = true:

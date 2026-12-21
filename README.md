@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/wmxscott/upkeep/actions/workflows/ci.yml/badge.svg)](https://github.com/wmxscott/upkeep/actions/workflows/ci.yml)
 
-Keep your tools up to date. `up` runs the update commands you list in a TOML file: the ones you pick, all of them in parallel, or, from an hourly job, the ones you've opted in that are due.
+Keep your tools up to date. `up` runs the update commands you list in a TOML file: the ones you pick, all of them in parallel, or, from a scheduled job, the ones you've opted in that are due.
 
 "Update everything" scripts tend to fail quietly when nobody is watching: a cask wants sudo, a git remote wants an SSH key touch, a CLI isn't logged in, two tools run `brew` at once. upkeep is built around that. Nothing runs unattended unless you mark it `auto`, tools that share a package manager take turns, every run is logged, and failures leave a one-line notice for your next shell. [topgrade](https://github.com/topgrade-rs/topgrade) is the big prior art and knows hundreds of tools. upkeep knows eleven presets and runs whatever else you tell it to: small, and config first.
 
@@ -25,7 +25,7 @@ up init                    # write ~/.config/upkeep/config.toml with the presets
 up brew mise               # run two tools
 up                         # pick from a list, most used first
 up --all                   # run every tool, in parallel
-up schedule install        # an hourly job that runs the auto tools when they're due
+up schedule install        # a daily job that runs the auto tools when they're due
 ```
 
 Set `auto = true` on the tools you trust to run unattended, then check the setup with `up doctor`.
@@ -36,8 +36,8 @@ Set `auto = true` on the tools you trust to run unattended, then check the setup
 
 ```toml
 [schedule]
-at = "08:00"            # daily and weekly tools become due at or after this local time
-shell = "zsh -lic"      # how commands and the scheduled job start; default "$SHELL -lc"
+at = "08:00"            # when the job runs, local time; or a list, ["08:00", "20:00"]
+# shell = "zsh -lc"     # how commands start; default "$SHELL -lc"
 
 [logs]
 keep_days = 30
@@ -75,8 +75,9 @@ run = "cd ~/dotfiles && git pull"   # an SSH remote: better kept manual
 | `interval` | `"daily"` | `"daily"`, `"weekly"`, `"<n>h"` or `"<n>d"`. Only `--auto` uses it |
 | `timeout` | `"1h"` | `"90s"`, `"30m"`, `"2h"`, or `0` for none. The whole process group is killed |
 | `env` | | Extra environment variables, as a table |
+| `shell` | `[schedule] shell` | This tool's shell, for the one tool that needs something else, such as `"zsh -lic"` for a shell function |
 
-Commands run through `shell`, with stdin closed and in their own process group. The default is your `$SHELL -lc`, so they see your login `PATH`, when that shell speaks POSIX sh (sh, bash, zsh, dash, ksh); otherwise it's `/bin/sh -lc`. A tool named like a command (`status`, `log`, …) runs with `up run <name>`.
+Commands run through `shell`, with stdin closed and in their own process group. The default is your `$SHELL -lc`, so they see your login `PATH`, when that shell speaks POSIX sh (sh, bash, zsh, dash, ksh); otherwise it's `/bin/sh -lc`. Avoid `-i`: an interactive shell with no terminal still runs your `.zshrc` for every command, and whatever that writes is then changed by a background job (see [endpoint security](#running-under-endpoint-security)). If a single tool needs interactive startup, such as `zinit`, which is a shell function, give that tool its own `shell`, or have it source its own setup: `run = "source ~/.local/share/zinit/zinit.git/zinit.zsh && zinit self-update && zinit update --all --quiet"`. A tool named like a command (`status`, `log`, …) runs with `up run <name>`.
 
 Unknown keys and bad values are errors in `up doctor`. Everywhere else they're warnings, and the default is used.
 
@@ -118,7 +119,7 @@ Each preset also sets `requires`, and most set `version`. `brew` leaves casks al
 | `up list` | Tools, auto flag, lock, interval, and when each is next due |
 | `up doctor` | Validate the config and explain why unattended runs fail. Exits 1 on config errors |
 | `up init [--force] [--print]` | Write a starter config |
-| `up schedule install\|remove\|status [--dry-run]` | Manage the hourly job |
+| `up schedule install\|remove\|status [--dry-run]` | Manage the scheduled job |
 | `up --version` | |
 
 ```
@@ -135,14 +136,14 @@ A run exits 1 if any tool failed, 2 on a usage or config error, and 130 when int
 
 ## Scheduling
 
-`up schedule install` sets up a job that runs `up --auto` every hour through `shell`, using the absolute path of the upkeep you installed it with.
+`up schedule install` sets up a job that runs `up --auto` at each `schedule.at` time and at login. The job starts upkeep directly, by its absolute path, with no shell in between; each tool still runs through `shell`. A Homebrew install is started by its `opt` path (`/opt/homebrew/opt/upkeep/bin/upkeep`), which stays the same across upgrades.
 
-- **macOS:** `~/Library/LaunchAgents/io.github.wmxscott.upkeep.plist`, loaded with `launchctl bootstrap gui/$UID`. `StartInterval` 3600 and `RunAtLoad`. Output goes to `~/.local/state/upkeep/schedule.log`.
-- **Linux:** `~/.config/systemd/user/upkeep.service` and `upkeep.timer` (`OnCalendar=hourly`, `Persistent=true`), enabled with `systemctl --user enable --now`. Output goes to the journal: `journalctl --user -u upkeep`.
+- **macOS:** `~/Library/LaunchAgents/io.github.wmxscott.upkeep.plist`, loaded with `launchctl bootstrap gui/$UID`. `StartCalendarInterval` at each `schedule.at` time, and `RunAtLoad`. launchd runs a time missed while the Mac slept once it wakes, and `RunAtLoad` covers one that was off. Output goes to `~/.local/state/upkeep/schedule.log`.
+- **Linux:** `~/.config/systemd/user/upkeep.service` and `upkeep.timer` (`OnCalendar=*-*-* 08:00:00` per time, `Persistent=true` to catch up after downtime), enabled with `systemctl --user enable --now`. Output goes to the journal: `journalctl --user -u upkeep`.
 
-`--dry-run` prints the files and commands instead. `up schedule status` shows whether the job is loaded, the last tick, and when the next tool is due. `up schedule remove` undoes the install. upkeep only manages its own job. A LaunchAgent or cron entry you wrote for an older update script is left alone, so remove that yourself.
+`--dry-run` prints the files and commands instead. `up schedule status` shows whether the job is loaded, the last tick, when the next tool is due, and whether the installed job is out of date. Run `up schedule install` again after upgrading from upkeep 1.0, or after changing `schedule.at`; `up doctor` tells you when. `up schedule remove` undoes the install. upkeep only manages its own job. A LaunchAgent or cron entry you wrote for an older update script is left alone, so remove that yourself.
 
-Each tick only asks what's due. A tool is due when it has no attempt, successful or failed, within its interval. Daily and weekly intervals are anchored to `schedule.at`: a daily tool runs once a day, on the first tick at or after 08:00. A laptop asleep at 08:00 catches up on its first tick after waking, and a failed tool is retried the next day rather than every hour. Hour intervals such as `"6h"` count from the last attempt. Manual runs count as attempts too. Ticks never overlap: a second one exits at once.
+Each tick only asks what's due. A tool is due when it has no attempt, successful or failed, within its interval. Daily and weekly intervals are anchored to the first `schedule.at` time: a daily tool runs once a day, on the first tick at or after 08:00. A laptop asleep at 08:00 catches up when it wakes, and a failed tool is retried the next day. Hour intervals such as `"6h"` count from the last attempt, but the job only runs at the `schedule.at` times, so give such a tool enough times: `at = ["08:00", "14:00", "20:00"]`. `up doctor` warns when the times are too far apart for an interval. Manual runs count as attempts too. Ticks never overlap: a second one exits at once.
 
 ### The failure notice
 
@@ -152,7 +153,7 @@ After a scheduled run with failures, upkeep writes one line to `~/.local/state/u
 upkeep: 2 updates failed (brew, cursor) — run: up status
 ```
 
-`up status` deletes it, and so does the next scheduled run without failures. To see it when you open a shell, without starting Python, add this to your `.zshrc` or `.bashrc`:
+A scheduled run that was killed before it finished (by a shutdown, or by security software) is reported by the next one: its unfinished tools show as failed, and they go in the notice. `up status` deletes the notice, and so does the next scheduled run without failures. To see it when you open a shell, without starting Python, add this to your `.zshrc` or `.bashrc`:
 
 ```sh
 [[ -s ${XDG_STATE_HOME:-$HOME/.local/state}/upkeep/notice ]] && cat "${XDG_STATE_HOME:-$HOME/.local/state}/upkeep/notice"
@@ -167,9 +168,16 @@ Run `up doctor` first. It flags auto tools that look risky, and reads the log of
 - **SSH keys.** `git pull` over SSH needs a key the job can use: in an agent it can reach, with no passphrase prompt and no hardware-key touch. Otherwise it fails with `Permission denied (publickey)`. Use an HTTPS remote, or keep the tool manual.
 - **sudo.** Nobody is there to type a password. Casks are the usual culprit: keep them in a manual `brew-cask` tool and run `up -i brew-cask` when you're at the keyboard.
 - **Logins.** CLIs that update through an account (`[unauthenticated]`, `not logged in`) need logging in once, in a terminal.
-- **PATH.** The job gets your shell's `PATH` only through `shell`. If tools are skipped as not found, or fail with `command not found`, set `shell` to match your terminal, such as `"zsh -lic"` when your `PATH` is set in `.zshrc`.
+- **PATH.** The job gets your shell's `PATH` only through `shell`, a login shell that isn't interactive. If tools are skipped as not found, or fail with `command not found`, set `PATH` where a login shell reads it: `~/.zprofile` or `~/.zshenv` for zsh, `~/.bash_profile` or `~/.profile` for bash. Don't add `-i` to `shell`: an interactive shell with no terminal runs all of `.zshrc` (plugin managers, completion setup, init caches) inside the background job.
+- **The job doesn't run at all.** If upkeep's own path changes or disappears, every tick fails before upkeep starts, and nothing can leave a notice. `up status` shows the last scheduled tick, and `up doctor` checks that the job's program still exists. Run `up schedule install` to rewrite the job.
 - **Two tools, one package manager.** `Another brew update process is already running` means two tools ran `brew` at once. Give them the same `lock`; `up doctor` spots this.
 - **Network.** Download failures are usually transient. The tool is retried at its next slot.
+
+### Running under endpoint security
+
+Endpoint security (EDR) agents such as SentinelOne or CrowdStrike can flag a scheduled update job as persistence: a login item that starts shells, which change files every later shell sources. One has killed an `up --auto` run mid-upgrade and deleted `upkeep`. upkeep keeps the job plain: it starts upkeep itself, at the `schedule.at` times rather than every hour, and runs commands through a login shell that isn't interactive. Keep `-i` out of `shell`.
+
+upkeep is a Python script run by Homebrew's ad-hoc-signed interpreter, so there is no developer identity an EDR can be told to trust. On a managed machine, ask the EDR admin for an exclusion on a path that survives upgrades, such as `/opt/homebrew/Cellar/upkeep/*` or `/opt/homebrew/opt/upkeep`.
 
 ## Files
 

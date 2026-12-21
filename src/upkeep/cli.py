@@ -28,7 +28,7 @@ commands:
   doctor                   check the config and why unattended runs fail
   init                     write a starter config
   schedule install|remove|status [--dry-run]
-                           the hourly job that runs `up --auto`
+                           the job that runs `up --auto` at schedule.at
   run TOOL...              run tools, even ones named like a command
 
 config: {config}
@@ -203,13 +203,17 @@ def _auto(ctx: Ctx, cfg: Config, args: argparse.Namespace) -> int:
         ctx.state.root.mkdir(parents=True, exist_ok=True)
         ctx.state.last_tick.write_text(history.iso(history.utcnow()) + "\n")
         _trim(ctx.state.schedule_log)
+        killed = history.reap(ctx.state)
         auto = [t for t in cfg.tools.values() if t.auto]
         tools = auto if args.force else due_tools(cfg, auto, History(ctx.state))
         if not tools:
             if ctx.out.isatty() or args.verbose:
                 ctx.print("nothing is due" if auto else "no tools have auto = true")
+            if killed:
+                ctx.print(f"the last scheduled run was killed: {', '.join(killed)}")
+                return 1 if _report(ctx, cfg, "auto", killed) else 0
             return 0
-        return _execute(ctx, cfg, tools, "auto", args)
+        return _execute(ctx, cfg, tools, "auto", args, killed)
     finally:
         tick.release()
 
@@ -240,7 +244,12 @@ def _trim(log: Path) -> None:
 
 
 def _execute(
-    ctx: Ctx, cfg: Config, tools: list[Tool], trigger: str, args: argparse.Namespace
+    ctx: Ctx,
+    cfg: Config,
+    tools: list[Tool],
+    trigger: str,
+    args: argparse.Namespace,
+    earlier: Mapping[str, history.ToolRecord] | None = None,
 ) -> int:
     tty = ctx.out.isatty()
     color = use_color(ctx.out, ctx.env)
@@ -253,15 +262,27 @@ def _execute(
     )
     with _sigterm_raises():
         run = runner.execute(tools)
-    hist = History(ctx.state)
     with contextlib.suppress(OSError):
-        hist.prune(cfg.keep_days)
-    auto_names = {n for n, t in cfg.tools.items() if t.auto}
-    history.update_notice(ctx.state, trigger, run.tools, auto_names)
-    failed = [n for n, r in run.tools.items() if r.status == "failed"]
-    if trigger == "auto":
-        _notify(cfg, run, failed)
+        History(ctx.state).prune(cfg.keep_days)
+    failed = _report(ctx, cfg, trigger, {**(earlier or {}), **run.tools}, runner.search_path)
     return 1 if failed else 0
+
+
+def _report(
+    ctx: Ctx,
+    cfg: Config,
+    trigger: str,
+    results: Mapping[str, history.ToolRecord],
+    search_path: Callable[[], str] | None = None,
+) -> list[str]:
+    """Update the notice and notify; returns the failed tools."""
+    auto_names = {n for n, t in cfg.tools.items() if t.auto}
+    history.update_notice(ctx.state, trigger, results, auto_names)
+    failed = [n for n, r in results.items() if r.status == "failed"]
+    if trigger == "auto":
+        path = search_path or (lambda: shell_path(cfg.shell_words(ctx.env), ctx.env))
+        _notify(cfg, results, failed, path)
+    return failed
 
 
 @contextlib.contextmanager
@@ -280,16 +301,21 @@ def _sigterm_raises():
         signal.signal(signal.SIGTERM, old)
 
 
-def _notify(cfg: Config, run: history.Run, failed: list[str]) -> None:
+def _notify(
+    cfg: Config,
+    results: Mapping[str, history.ToolRecord],
+    failed: list[str],
+    search_path: Callable[[], str],
+) -> None:
     if cfg.notify == "never":
         return
     if failed:
-        notify.send("upkeep", history.notice_text(failed))
+        notify.send("upkeep", history.notice_text(failed), path=search_path())
     elif cfg.notify == "always":
-        ok = [n for n, r in run.tools.items() if r.status == "ok"]
-        changed = [n for n, r in run.tools.items() if r.version_change]
+        ok = [n for n, r in results.items() if r.status == "ok"]
+        changed = [n for n, r in results.items() if r.version_change]
         text = f"{len(ok)} updated" + (f"; new versions: {', '.join(changed)}" if changed else "")
-        notify.send("upkeep", text)
+        notify.send("upkeep", text, path=search_path())
 
 
 # reporting
@@ -526,8 +552,11 @@ def cmd_doctor(ctx: Ctx, argv: list[str]) -> int:
         ctx.print(s.bad(f"✗ {e}"))
         return 1
     shell = cfg.shell_words(ctx.env)
+    job_problems: list[str] = []
     try:
-        installed: bool | None = schedule.backend(ctx.env, ctx.state).installed()
+        backend = schedule.backend(ctx.env, ctx.state)
+        installed: bool | None = backend.installed()
+        job_problems = backend.problems(schedule.job_argv(schedule.up_program()), cfg.times)
     except RuntimeError:
         installed = None
     ctx.print(f"config    {paths.pretty(path, ctx.env)}" + (" (legacy location)" if legacy else ""))
@@ -535,7 +564,7 @@ def cmd_doctor(ctx: Ctx, argv: list[str]) -> int:
     ctx.print(f"state     {paths.pretty(ctx.state.root, ctx.env)}")
     ctx.print(f"schedule  {'installed' if installed else 'not installed'}")
     ctx.print()
-    findings = doctor.diagnose(cfg, ctx.state, shell_path(shell, ctx.env), installed)
+    findings = doctor.diagnose(cfg, ctx.state, shell_path(shell, ctx.env), installed, job_problems)
     if legacy:
         findings.insert(
             0,
@@ -600,8 +629,8 @@ def cmd_init(ctx: Ctx, argv: list[str]) -> int:
 def cmd_schedule(ctx: Ctx, argv: list[str]) -> int:
     p = Parser(
         prog=f"{ctx.prog} schedule",
-        description="Manage the hourly job that runs "
-        "`up --auto`: a LaunchAgent on macOS, a systemd user timer on Linux.",
+        description="Manage the job that runs `up --auto` at the schedule.at times "
+        "and at login: a LaunchAgent on macOS, a systemd user timer on Linux.",
     )
     p.add_argument("action", choices=["install", "remove", "status"])
     p.add_argument("--dry-run", action="store_true", help="print the files and commands only")
@@ -621,8 +650,8 @@ def cmd_schedule(ctx: Ctx, argv: list[str]) -> int:
             cfg = ctx.config()
         except ConfigError:
             cfg = Config()
-        argv_job = schedule.job_argv(cfg, schedule.up_program(), ctx.env)
-        plan = backend.install_plan(argv_job)
+        argv_job = schedule.job_argv(schedule.up_program())
+        plan = backend.install_plan(argv_job, cfg.times)
     else:
         if not backend.installed() and not args.dry_run:
             ctx.print("no job is installed")
@@ -639,7 +668,9 @@ def cmd_schedule(ctx: Ctx, argv: list[str]) -> int:
     if errors:
         return 1
     if args.action == "install":
-        ctx.print(f"installed the hourly {backend.name} job: {' '.join(argv_job)}")
+        ctx.print(
+            f"installed the {backend.name} job: {' '.join(argv_job)}, at {_times(cfg)} and at login"
+        )
         if not any(t.auto for t in cfg.tools.values()):
             ctx.print("no tools have auto = true yet, so it will do nothing")
     else:
@@ -647,13 +678,22 @@ def cmd_schedule(ctx: Ctx, argv: list[str]) -> int:
     return 0
 
 
+def _times(cfg: Config) -> str:
+    return ", ".join(f"{t:%H:%M}" for t in cfg.times)
+
+
 def _schedule_status(ctx: Ctx, backend) -> int:
+    from upkeep import schedule
+
     rows = backend.status()
     tick = _read_tick(ctx.state)
     rows.append(("last tick", ago(tick) if tick else "never"))
     with contextlib.suppress(ConfigError):
         ctx.quiet = True
         cfg = ctx.config()
+        rows.append(("runs at", f"{_times(cfg)} and at login"))
+        argv_job = schedule.job_argv(schedule.up_program())
+        rows.extend(("problem", p) for p in backend.problems(argv_job, cfg.times))
         auto = [t for t in cfg.tools.values() if t.auto]
         if auto:
             latest = History(ctx.state).latest({t.name for t in auto})

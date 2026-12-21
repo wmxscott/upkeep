@@ -12,10 +12,12 @@ HEADER = """\
 # upkeep config: https://github.com/wmxscott/upkeep#configuration
 
 [schedule]
-# Daily and weekly tools become due at or after this local time.
+# When the scheduled job runs, local time; a list such as ["08:00", "20:00"]
+# runs it more than once a day. Daily and weekly tools are due from the first.
 at = "08:00"
-# How commands, and the scheduled job, are started. Default: "$SHELL -lc".
-# shell = "zsh -lic"
+# How commands are started. Default: "$SHELL -lc", a login shell. Set PATH in
+# ~/.zprofile or ~/.zshenv rather than adding -i: see `up doctor`.
+# shell = "zsh -lc"
 
 [logs]
 keep_days = 30
@@ -38,6 +40,7 @@ on = "failure"
 # interval = "daily"        # "daily", "weekly", "<n>h" or "<n>d"
 # timeout = "1h"
 # env = { HOMEBREW_NO_ENV_HINTS = "1" }
+# shell = "zsh -lic"        # this tool only, when it needs interactive startup
 #
 # Presets: {presets}
 """

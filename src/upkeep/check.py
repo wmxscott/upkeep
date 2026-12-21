@@ -70,7 +70,7 @@ def run_checks(
             for lock in locks:
                 lock.acquire()
             try:
-                results[tool.name] = check_one(tool, shell, env)
+                results[tool.name] = check_one(tool, cfg.tool_shell(tool, env), env)
             finally:
                 for lock in locks:
                     lock.release()
