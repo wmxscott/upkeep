@@ -246,8 +246,9 @@ class Runner:
             self.run.tools[tool.name] = rec
             self.run.save()
         self.reporter.started(tool.name)
+        shell = self.cfg.tool_shell(tool, self.env)
         if tool.version:
-            rec.version_before = capture_first_line(self.shell, tool.version, env)
+            rec.version_before = capture_first_line(shell, tool.version, env)
         t0 = self.clock()
         log_path = self.run.log_path(tool.name)
         with log_path.open("w", encoding="utf-8") as log:
@@ -260,7 +261,7 @@ class Runner:
         rec.duration = round(self.clock() - t0, 2)
         rec.exit_code = code
         if tool.version and code == 0:
-            rec.version_after = capture_first_line(self.shell, tool.version, env)
+            rec.version_after = capture_first_line(shell, tool.version, env)
         if reason:
             rec.status, rec.reason = "failed", reason
         elif code == 0:
@@ -270,7 +271,7 @@ class Runner:
         return rec
 
     def _popen(self, tool: Tool, env: dict[str, str], **kw) -> subprocess.Popen:
-        proc = subprocess.Popen([*self.shell, tool.run], env=env, **kw)
+        proc = subprocess.Popen([*self.cfg.tool_shell(tool, self.env), tool.run], env=env, **kw)
         with self._mutex:
             self._procs.add(proc)
         return proc

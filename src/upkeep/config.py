@@ -38,6 +38,7 @@ TOOL_KEYS = (
     "interval",
     "timeout",
     "env",
+    "shell",
 )
 SECTION_KEYS = {
     "schedule": ("at", "shell"),
@@ -83,18 +84,27 @@ class Tool:
     timeout: float | None = DEFAULT_TIMEOUT
     env: Mapping[str, str] = field(default_factory=dict)
     preset: str | None = None
+    shell: tuple[str, ...] | None = None
 
 
 @dataclass
 class Config:
     path: Path | None = None
-    at: time = time(8, 0)
+    times: tuple[time, ...] = (time(8, 0),)
     shell: tuple[str, ...] | None = None
     keep_days: int = 30
     notify: str = "failure"
     tools: dict[str, Tool] = field(default_factory=dict)
     problems: list[str] = field(default_factory=list)
     legacy: bool = False
+
+    @property
+    def at(self) -> time:
+        """The anchor for day intervals: the earliest scheduled time."""
+        return self.times[0]
+
+    def tool_shell(self, tool: Tool, env: Mapping[str, str] = os.environ) -> tuple[str, ...]:
+        return tool.shell or self.shell_words(env)
 
     def shell_words(self, env: Mapping[str, str] = os.environ) -> tuple[str, ...]:
         """How commands are launched: the command string is appended as one argument.
@@ -151,6 +161,32 @@ def parse_time(value: Any) -> time:
     raise ValueError('must be a local time like "08:00"')
 
 
+def parse_times(value: Any) -> tuple[time, ...]:
+    items = value if isinstance(value, list) else [value]
+    if not items:
+        raise ValueError('must be a local time like "08:00", or a list of them')
+    return tuple(sorted(set(map(parse_time, items))))
+
+
+def parse_shell(value: Any) -> tuple[str, ...]:
+    words = tuple(shlex.split(_str(value)))
+    if not words:
+        raise ValueError("must name a shell")
+    return words
+
+
+def interactive_shell(words: tuple[str, ...]) -> bool:
+    """Whether the shell flags ask for an interactive shell (`-i`, `-lic`, …)."""
+    for word in words[1:]:
+        if word == "--interactive" or (
+            word.startswith("-") and not word.startswith("--") and "i" in word[1:]
+        ):
+            return True
+        if word.startswith("-") and "c" in word and not word.startswith("--"):
+            break
+    return False
+
+
 def _str(value: Any) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError("must be a non-empty string")
@@ -185,6 +221,7 @@ PARSERS = {
     "interval": parse_interval,
     "timeout": parse_duration,
     "env": _env,
+    "shell": parse_shell,
 }
 
 
@@ -275,12 +312,9 @@ def _setting(cfg: Config, section: str, key: str, value: Any) -> None:
     where = f"[{section}] {key}"
     try:
         if (section, key) == ("schedule", "at"):
-            cfg.at = parse_time(value)
+            cfg.times = parse_times(value)
         elif (section, key) == ("schedule", "shell"):
-            words = tuple(shlex.split(_str(value)))
-            if not words:
-                raise ValueError("must name a shell")
-            cfg.shell = words
+            cfg.shell = parse_shell(value)
         elif (section, key) == ("logs", "keep_days"):
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError("must be a whole number of days, at least 1")

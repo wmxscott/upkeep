@@ -1,28 +1,32 @@
-"""The hourly `up --auto` job: a LaunchAgent on macOS, a systemd user timer on Linux.
+"""The `up --auto` job: a LaunchAgent on macOS, a systemd user timer on Linux.
 
-The job only supplies the tick. `up --auto` decides what is due, so a machine
-that slept through 08:00 catches up on its first tick after waking.
+The job ticks at the `schedule.at` times and at login, and starts upkeep
+itself, with no shell in between. `up --auto` decides what is due. launchd
+runs a tick missed during sleep on waking, and systemd's `Persistent=` one
+missed while the machine was off, so a machine that slept through 08:00 still
+catches up.
 """
 
 from __future__ import annotations
 
 import os
 import plistlib
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import time
 from pathlib import Path
 
 from upkeep import paths
-from upkeep.config import Config
 
 LABEL = "io.github.wmxscott.upkeep"
 UNIT = "upkeep"
-INTERVAL = 3600
-PASS_ENV = ("UPKEEP_CONFIG", "XDG_CONFIG_HOME", "XDG_STATE_HOME")
+PASS_ENV = ("SHELL", "UPKEEP_CONFIG", "XDG_CONFIG_HOME", "XDG_STATE_HOME")
+CELLAR_RE = re.compile(r"^(?P<prefix>/.+)/Cellar/(?P<name>[^/]+)/[^/]+/(?P<rest>.+)$")
 
 Exec = Callable[[Sequence[str]], subprocess.CompletedProcess]
 
@@ -56,7 +60,8 @@ def up_program(argv0: str | None = None) -> list[str]:
     """How the job should start upkeep, as an absolute path.
 
     Prefers the `upkeep` name when it sits next to `up`, since Homebrew and
-    others ship an unrelated `up`.
+    others ship an unrelated `up`, and Homebrew's `opt` path, which outlives
+    upgrades.
     """
     argv0 = argv0 if argv0 is not None else sys.argv[0]
     base = os.path.basename(argv0)
@@ -71,17 +76,25 @@ def up_program(argv0: str | None = None) -> list[str]:
     sibling = os.path.join(os.path.dirname(path), "upkeep")
     if os.path.basename(path) != "upkeep" and os.access(sibling, os.X_OK):
         path = sibling
-    return [path]
+    return [homebrew_opt(path)]
 
 
-def job_argv(cfg: Config, program: Sequence[str], env: Mapping[str, str]) -> list[str]:
-    """The shell, resolved to an absolute path, running `up --auto`."""
-    shell = list(cfg.shell_words(env))
-    if not shell[0].startswith("/"):
-        found = shutil.which(shell[0], path=env.get("PATH"))
-        if found:
-            shell[0] = found
-    return [*shell, shlex.join([*program, "--auto"])]
+def homebrew_opt(path: str) -> str:
+    """`<prefix>/opt/<name>/…` for a path that leads into a Homebrew keg, else `path`."""
+    hop = path
+    for _ in range(16):
+        m = CELLAR_RE.match(hop)
+        if m:
+            opt = f"{m['prefix']}/opt/{m['name']}/{m['rest']}"
+            return opt if os.access(opt, os.X_OK) else path
+        if not os.path.islink(hop):
+            break
+        hop = os.path.normpath(os.path.join(os.path.dirname(hop), os.readlink(hop)))
+    return path
+
+
+def job_argv(program: Sequence[str]) -> list[str]:
+    return [*program, "--auto"]
 
 
 def job_env(env: Mapping[str, str]) -> dict[str, str]:
@@ -96,7 +109,7 @@ class Backend:
         self.state = state
         self.exec = run or default_exec
 
-    def install_plan(self, argv: list[str]) -> Plan:
+    def install_plan(self, argv: list[str], times: Sequence[time]) -> Plan:
         raise NotImplementedError
 
     def remove_plan(self) -> Plan:
@@ -104,6 +117,36 @@ class Backend:
 
     def installed(self) -> bool:
         raise NotImplementedError
+
+    def program(self) -> str | None:
+        """The executable the installed job starts."""
+        raise NotImplementedError
+
+    def problems(self, argv: list[str], times: Sequence[time]) -> list[str]:
+        """What is wrong with the installed job, compared with what `install` writes now."""
+        if not self.installed():
+            return []
+        out = []
+        program = self.program()
+        if program and not os.access(program, os.X_OK):
+            out.append(
+                f"the scheduled job starts {program}, which is gone, so every run fails: "
+                "run `up schedule install`"
+            )
+        else:
+            plan = self.install_plan(argv, times)
+            for path, text in plan.files.items():
+                try:
+                    current = path.read_text()
+                except OSError:
+                    current = None
+                if current != text:
+                    out.append(
+                        "the installed job differs from what `up schedule install` writes now "
+                        "(an older upkeep, or a changed schedule.at): run `up schedule install`"
+                    )
+                    break
+        return out
 
     def status(self) -> list[tuple[str, str]]:
         raise NotImplementedError
@@ -137,12 +180,12 @@ class Launchd(Backend):
     def domain(self) -> str:
         return f"gui/{os.getuid()}"
 
-    def render(self, argv: list[str]) -> str:
+    def render(self, argv: list[str], times: Sequence[time]) -> str:
         log = str(self.state.schedule_log)
         data: dict = {
             "Label": LABEL,
             "ProgramArguments": argv,
-            "StartInterval": INTERVAL,
+            "StartCalendarInterval": [{"Hour": t.hour, "Minute": t.minute} for t in times],
             "RunAtLoad": True,
             "StandardOutPath": log,
             "StandardErrorPath": log,
@@ -152,9 +195,9 @@ class Launchd(Backend):
             data["EnvironmentVariables"] = extra
         return plistlib.dumps(data, sort_keys=False).decode()
 
-    def install_plan(self, argv: list[str]) -> Plan:
+    def install_plan(self, argv: list[str], times: Sequence[time]) -> Plan:
         return Plan(
-            files={self.plist: self.render(argv)},
+            files={self.plist: self.render(argv, times)},
             before=[["launchctl", "bootout", f"{self.domain}/{LABEL}"]],
             after=[["launchctl", "bootstrap", self.domain, str(self.plist)]],
         )
@@ -167,6 +210,13 @@ class Launchd(Backend):
 
     def installed(self) -> bool:
         return self.plist.exists()
+
+    def program(self) -> str | None:
+        try:
+            args = plistlib.loads(self.plist.read_bytes()).get("ProgramArguments")
+        except (OSError, ValueError, plistlib.InvalidFileException, AttributeError):
+            return None
+        return args[0] if isinstance(args, list) and args and isinstance(args[0], str) else None
 
     def status(self) -> list[tuple[str, str]]:
         if not self.installed():
@@ -227,22 +277,26 @@ class Systemd(Backend):
             lines.append("Environment=" + _systemd_quote(f"{k}={v}", dollar=False))
         return "\n".join(lines) + "\n"
 
-    def render_timer(self) -> str:
-        return (
-            "[Unit]\n"
-            "Description=Hourly upkeep tick\n"
-            "\n"
-            "[Timer]\n"
-            "OnCalendar=hourly\n"
-            "Persistent=true\n"
-            "\n"
-            "[Install]\n"
-            "WantedBy=timers.target\n"
-        )
+    def render_timer(self, times: Sequence[time]) -> str:
+        lines = [
+            "[Unit]",
+            "Description=Run upkeep at " + ", ".join(f"{t:%H:%M}" for t in times),
+            "",
+            "[Timer]",
+            *(f"OnCalendar=*-*-* {t:%H:%M}:00" for t in times),
+            "Persistent=true",
+            "",
+            "[Install]",
+            "WantedBy=timers.target",
+        ]
+        return "\n".join(lines) + "\n"
 
-    def install_plan(self, argv: list[str]) -> Plan:
+    def install_plan(self, argv: list[str], times: Sequence[time]) -> Plan:
         return Plan(
-            files={self.service: self.render_service(argv), self.timer: self.render_timer()},
+            files={
+                self.service: self.render_service(argv),
+                self.timer: self.render_timer(times),
+            },
             after=[
                 ["systemctl", "--user", "daemon-reload"],
                 ["systemctl", "--user", "enable", "--now", f"{UNIT}.timer"],
@@ -258,6 +312,20 @@ class Systemd(Backend):
 
     def installed(self) -> bool:
         return self.timer.exists() and self.service.exists()
+
+    def program(self) -> str | None:
+        try:
+            text = self.service.read_text()
+        except OSError:
+            return None
+        for line in text.splitlines():
+            if line.startswith("ExecStart="):
+                try:
+                    words = shlex.split(line[len("ExecStart=") :])
+                except ValueError:
+                    return None
+                return words[0].replace("$", "$").replace("%%", "%") if words else None
+        return None
 
     def status(self) -> list[tuple[str, str]]:
         if not self.installed():

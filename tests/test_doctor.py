@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import tomllib
+from datetime import time, timedelta
 
 from upkeep import doctor
 from upkeep.config import Tool, parse
@@ -69,3 +70,33 @@ def test_diagnose(state):
     assert any("c: no-such-exe-xyz not found on PATH" in t for _, t in text)
     assert any("a: last run failed (exit 1): not logged in" in t for _, t in text)
     assert any("up schedule install" in t for _, t in text)
+
+
+def test_interactive_schedule_shell_warns(state):
+    cfg = parse(tomllib.loads('[schedule]\nshell = "zsh -lic"\n[tools.a]\nrun = "true"\n'))
+    found = doctor.diagnose(cfg, state, "/usr/bin:/bin", schedule_installed=None)
+    assert any("interactive shell (zsh -lic)" in f.text for f in found)
+    cfg = parse(tomllib.loads('[schedule]\nshell = "zsh -lc"\n[tools.a]\nrun = "true"\n'))
+    found = doctor.diagnose(cfg, state, "/usr/bin:/bin", schedule_installed=None)
+    assert not any("interactive" in f.text for f in found)
+
+
+def test_hour_interval_longer_than_the_schedule_allows(state):
+    tools = '[tools.a]\nrun = "true"\nauto = true\ninterval = "6h"\n'
+    found = doctor.diagnose(parse(tomllib.loads(tools)), state, "", schedule_installed=None)
+    assert any("a (auto): interval 6h is shorter than the 24h" in f.text for f in found)
+    spread = '[schedule]\nat = ["02:00", "08:00", "14:00", "20:00"]\n' + tools
+    found = doctor.diagnose(parse(tomllib.loads(spread)), state, "", schedule_installed=None)
+    assert not any("interval" in f.text for f in found)
+
+
+def test_longest_gap_wraps_around_midnight():
+    assert doctor.longest_gap([time(8, 0)]) == timedelta(hours=24)
+    assert doctor.longest_gap([time(8, 0), time(20, 0)]) == timedelta(hours=12)
+    assert doctor.longest_gap([time(1, 0), time(8, 0)]) == timedelta(hours=17)
+
+
+def test_schedule_problems_are_reported(state):
+    cfg = parse(tomllib.loads('[tools.a]\nrun = "true"\n'))
+    found = doctor.diagnose(cfg, state, "", True, ["the job is broken"])
+    assert ("warn", "the job is broken") in [(f.level, f.text) for f in found]

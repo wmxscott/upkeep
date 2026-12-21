@@ -134,6 +134,16 @@ def test_background_process_holding_the_pipe_does_not_hang(state, recorder, env,
     assert run.tools["x"].status == "ok"
 
 
+def test_tool_shell_overrides_the_schedule_shell(state, recorder, env, tmp_path):
+    shell = tmp_path / "myshell"
+    shell.write_text('#!/bin/sh\necho "via myshell"\nexec /bin/sh "$@"\n')
+    shell.chmod(0o755)
+    tools = [Tool("own", "echo ran", shell=(str(shell), "-c")), Tool("plain", "echo ran")]
+    run = make_runner(state, recorder, env).execute(tools)
+    assert "via myshell" in run.log_path("own").read_text()
+    assert "via myshell" not in run.log_path("plain").read_text()
+
+
 def test_run_ids_do_not_collide(state, recorder, env):
     a = make_runner(state, recorder, env).execute([Tool("x", "true")])
     b = make_runner(state, recorder, env).execute([Tool("x", "true")])

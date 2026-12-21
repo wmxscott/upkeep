@@ -5,7 +5,7 @@ import json
 import pytest
 
 from upkeep import __version__, cli, paths, schedule
-from upkeep.history import History
+from upkeep.history import History, ToolRecord
 
 
 @pytest.fixture
@@ -110,6 +110,25 @@ def test_auto_runs_due_tools_once(up, write_config, state, no_side_effects):
 
     code, out, _ = up("--auto", "--force")
     assert code == 1 and "[good] fine" in out
+
+
+def test_auto_reports_a_run_that_was_killed(up, write_config, state, no_side_effects):
+    write_config(TOOLS)
+    up("--auto")
+    killed = History(state).new_run("auto")
+    killed.tools["good"] = ToolRecord("running", started=killed.started, log="good.log")
+    killed.tools["manual"] = ToolRecord("pending")
+    killed.save()
+    no_side_effects.clear()
+    code, out, _ = up("--auto")
+    assert code == 1 and "killed" in out
+    rec = History(state).latest({"good"})["good"][1]
+    assert rec.status == "failed" and "killed" in (rec.reason or "")
+    assert "good" in state.notice.read_text() and "manual" in state.notice.read_text()
+    assert no_side_effects and "good" in no_side_effects[0][1]
+    no_side_effects.clear()
+    assert up("--auto")[0] == 0
+    assert no_side_effects == []
 
 
 def test_notify_never(up, write_config, no_side_effects):
@@ -254,6 +273,12 @@ run = "false"
     assert up("check", "a", "b")[0] == 0
 
 
+def test_doctor_warns_about_an_interactive_shell(up, write_config):
+    write_config(TOOLS, header='[schedule]\nshell = "/bin/sh -ic"\n')
+    code, out, _ = up("doctor")
+    assert code == 0 and "interactive shell" in out
+
+
 def test_doctor_exit_codes(up, write_config):
     write_config(TOOLS)
     code, out, _ = up("doctor")
@@ -307,17 +332,20 @@ def test_schedule_dry_run(up, write_config, monkeypatch):
     monkeypatch.setattr(schedule, "up_program", lambda: ["/opt/bin/upkeep"])
     code, out, _ = up("schedule", "install", "--dry-run")
     assert code == 0
-    assert "upkeep.timer" in out and "OnCalendar=hourly" in out
-    assert '"/bin/sh" "-c" "/opt/bin/upkeep --auto"' in out
+    assert "upkeep.timer" in out and "OnCalendar=*-*-* 08:00:00" in out
+    assert 'ExecStart="/opt/bin/upkeep" "--auto"' in out
     assert "$ systemctl --user enable --now upkeep.timer" in out
 
 
-def test_schedule_install_applies(up, write_config, monkeypatch, fake_exec, env):
+def test_schedule_install_applies(up, write_config, monkeypatch, fake_exec, env, tmp_path):
     write_config(TOOLS)
     fake = fake_exec()
+    exe = tmp_path / "upkeep"
+    exe.write_text("#!/bin/sh\n")
+    exe.chmod(0o755)
     monkeypatch.setattr(schedule, "default_exec", fake)
     monkeypatch.setattr(schedule.sys, "platform", "darwin")
-    monkeypatch.setattr(schedule, "up_program", lambda: ["/opt/bin/upkeep"])
+    monkeypatch.setattr(schedule, "up_program", lambda: [str(exe)])
     code, out, _ = up("schedule", "install")
     assert code == 0 and "installed" in out
     plist = schedule.Launchd(env, paths.state(env)).plist
@@ -325,6 +353,10 @@ def test_schedule_install_applies(up, write_config, monkeypatch, fake_exec, env)
     assert [c[:2] for c in fake.calls] == [["launchctl", "bootout"], ["launchctl", "bootstrap"]]
     code, out, _ = up("schedule", "status")
     assert "last tick" in out and "next due" in out
+    assert "08:00 and at login" in out and "problem" not in out
+    write_config(TOOLS, header='[schedule]\nat = ["08:00", "20:00"]\nshell = "/bin/sh -c"\n')
+    code, out, _ = up("schedule", "status")
+    assert "problem" in out and "up schedule install" in out
     code, out, _ = up("schedule", "remove")
     assert code == 0 and not plist.exists()
 

@@ -56,5 +56,15 @@ def test_weekly():
 def test_hours_ignore_at():
     six = Interval(6, "h")
     assert is_due(six, None, dt(10, 3), AT)
-    assert not is_due(six, dt(10, 3), dt(10, 8, 59), AT)
+    assert not is_due(six, dt(10, 3), dt(10, 8, 29), AT)
     assert is_due(six, dt(10, 3), dt(10, 9), AT)
+
+
+def test_hour_interval_tolerates_a_slightly_early_tick():
+    twelve = Interval(12, "h")
+    last = datetime(2026, 3, 10, 8, 0, 5)
+    assert is_due(twelve, last, dt(10, 20), AT)
+    assert not is_due(twelve, last, dt(10, 19, 29), AT)
+    one = Interval(1, "h")
+    assert is_due(one, dt(10, 8), dt(10, 8, 45), AT)
+    assert not is_due(one, dt(10, 8), dt(10, 8, 44), AT)
