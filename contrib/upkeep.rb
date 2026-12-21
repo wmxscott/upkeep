@@ -4,8 +4,8 @@ class Upkeep < Formula
 
   desc "Run your update commands in parallel, on demand or on a catch-up schedule"
   homepage "https://github.com/wmxscott/upkeep"
-  url "https://github.com/wmxscott/upkeep/archive/refs/tags/v1.0.1.tar.gz"
-  sha256 "b81e380a3414c63e28f601ff24232280b5d0262c2d2fcabc7331b77ef322b4ac"
+  url "https://github.com/wmxscott/upkeep/archive/refs/tags/v1.1.0.tar.gz"
+  sha256 "5a0f9c914ef9b6d82bfb826359aed471ba69b97e9434822f3e9e9ee2ba450fb1"
   license "MIT"
   head "https://github.com/wmxscott/upkeep.git", branch: "main"
 
