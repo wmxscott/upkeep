@@ -202,6 +202,6 @@ def test_problems_with_a_job_from_upkeep_1_0(env, state, tmp_path):
     exe = _exe(tmp_path / "upkeep")
     b = schedule.Launchd(env, state)
     b.plist.parent.mkdir(parents=True)
-    old = {"Label": schedule.LABEL, "ProgramArguments": ["/bin/zsh", "-lic", f"{exe} --auto"]}
+    old = {"Label": schedule.LABEL, "ProgramArguments": ["/bin/sh", "-lc", f"{exe} --auto"]}
     b.plist.write_bytes(plistlib.dumps(old))
     assert "differs" in b.problems([str(exe), "--auto"], AT)[0]
